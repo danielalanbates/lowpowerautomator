@@ -73,6 +73,9 @@ def make_test_app(tmpdir, brightness_ctrl):
     app.time_threshold_minutes = 90
     app.notification_shown = False
     app.last_battery_level = 80
+    app._pending_drop_reading = None
+    app._last_power_source = None
+    app._ws_observers = []
     app._last_lid_closed = False
     app.setup_complete = True
     app.battery_history = []
@@ -129,7 +132,7 @@ class TestBrightnessRestore(unittest.TestCase):
 
             # Now simulate plugging into AC with lid open
             app.get_battery_level = MagicMock(return_value=25)
-            app.is_on_battery = MagicMock(return_value=False)
+            app.get_power_source = MagicMock(return_value="ac")
             app.is_lid_closed = MagicMock(return_value=False)
             app.get_power_mode = MagicMock(return_value=0)
 
@@ -155,7 +158,7 @@ class TestBrightnessRestore(unittest.TestCase):
         ctrl = FakeBrightnessController({1: {"brightness": 0.92, "builtin": True, "asleep": False}})
         app = make_test_app(self.tmpdir.name, ctrl)
         app.get_battery_level = MagicMock(return_value=60)
-        app.is_on_battery = MagicMock(return_value=True)
+        app.get_power_source = MagicMock(return_value="battery")
         app.is_lid_closed = MagicMock(return_value=False)
         app.get_power_mode = MagicMock(return_value=0)
         app.should_trigger_threshold = MagicMock(return_value=False)
@@ -174,7 +177,7 @@ class TestBrightnessRestore(unittest.TestCase):
         self.assertEqual(app._pre_lpm_brightness["1"]["brightness"], 0.92)
 
         # Tick 3: user plugs into AC -> restores to 0.92
-        app.is_on_battery = MagicMock(return_value=False)
+        app.get_power_source = MagicMock(return_value="ac")
         app.get_power_mode = MagicMock(return_value=0)
         with patch("lowpower_automator.rumps.notification"):
             app.check_battery(None)
@@ -188,7 +191,7 @@ class TestBrightnessRestore(unittest.TestCase):
         ctrl.displays[1]["brightness"] = 0.50
 
         app.get_battery_level = MagicMock(return_value=40)
-        app.is_on_battery = MagicMock(return_value=False)
+        app.get_power_source = MagicMock(return_value="ac")
         app.is_lid_closed = MagicMock(return_value=True)
         app.get_power_mode = MagicMock(return_value=0)
 
@@ -210,7 +213,7 @@ class TestBrightnessRestore(unittest.TestCase):
         app._save_pre_lpm_brightness({"1": {"brightness": 0.90, "builtin": True}})
 
         app.get_battery_level = MagicMock(return_value=40)
-        app.is_on_battery = MagicMock(return_value=False)
+        app.get_power_source = MagicMock(return_value="ac")
         app.is_lid_closed = MagicMock(return_value=False)
         app.get_power_mode = MagicMock(return_value=0)
 
@@ -239,7 +242,7 @@ class TestBrightnessRestore(unittest.TestCase):
         self.assertEqual(app._pre_lpm_brightness["1"]["brightness"], 0.77)
 
         app.get_battery_level = MagicMock(return_value=50)
-        app.is_on_battery = MagicMock(return_value=False)
+        app.get_power_source = MagicMock(return_value="ac")
         app.is_lid_closed = MagicMock(return_value=False)
         app.get_power_mode = MagicMock(return_value=0)
         with patch("lowpower_automator.rumps.notification"):
@@ -331,7 +334,7 @@ class TestBrightnessRestore(unittest.TestCase):
 
         app.restore_pre_lpm_brightness = tracked_restore
         app.get_battery_level = MagicMock(return_value=30)
-        app.is_on_battery = MagicMock(return_value=False)
+        app.get_power_source = MagicMock(return_value="ac")
         app.is_lid_closed = MagicMock(return_value=False)
         app.get_power_mode = MagicMock(return_value=0)
 

@@ -199,7 +199,10 @@ class LowPowerAutomator(rumps.App):
         self.threshold_mode = self.config.get("threshold_mode", "percentage")
         self.time_threshold_minutes = self.config.get("time_threshold_minutes", 90)
         self.notification_shown = False
-        self.last_battery_level = 100
+        self.last_battery_level = None
+        self._pending_drop_reading = None
+        self._last_power_source = None
+        self._ws_observers = []
         # Last *confirmed* clamshell reading (None until we get one). Used as a
         # fail-safe fallback when ioreg gives no usable signal — see is_lid_closed().
         self._last_lid_closed = None
@@ -247,6 +250,10 @@ class LowPowerAutomator(rumps.App):
         self._pre_lpm_brightness: Dict[str, Dict[str, Any]] = self._load_pre_lpm_brightness()
         self._last_non_lpm_brightness: Dict[str, Dict[str, Any]] = {}
         self._brightness_verify_timer = None
+        init_lvl = self.get_battery_level()
+        if init_lvl is not None and init_lvl > 0:
+            self.last_battery_level = init_lvl
+        self._last_power_source = self.get_power_source()
         if not self._pre_lpm_brightness and not self.is_lid_closed() and self.get_power_mode() == 0:
             self._sample_non_lpm_brightness()
 
@@ -309,6 +316,8 @@ class LowPowerAutomator(rumps.App):
         except Exception:
             for sig in (signal.SIGTERM, signal.SIGHUP):
                 signal.signal(sig, lambda signum, frame: self._on_signal(signum))
+
+        self._register_workspace_observers()
 
         self.timer = rumps.Timer(self.check_battery, 5)
         self.timer.start()
@@ -429,25 +438,28 @@ class LowPowerAutomator(rumps.App):
         We compare projected runtime (system estimate) against the time left
         until the target. If runtime is at/under the remaining window (plus a
         safety margin), engage LPM to stretch the battery.
+
+        Fail-safe rule: if any required signal (power source, lid state, or
+        runtime estimate) is absent or unreliable, NEVER assume Low Power Mode.
         """
         mins_left = self._minutes_until_target()
         if mins_left is None or mins_left <= 0:
             return False
-        # On AC there's nothing to conserve.
-        if not self.is_on_battery():
+        # Require positively confirmed battery power; absent signal -> False.
+        if self.get_power_source() != "battery":
             return False
-        # Lid closed: pmset loses the runtime estimate and misreports the
-        # battery level, which made the fallback below force LPM by default.
+        # Lid closed (or unknown lid signal): never activate LPM.
         if self.is_lid_closed():
             return False
         runtime = self.get_time_remaining_minutes()
         if runtime is None:
-            # No estimate yet — fall back to a battery-% heuristic, using the
-            # debounced last-known level if the fresh reading looks glitched.
+            # Missing runtime estimate (very common right after unplugging while
+            # macOS says "(no estimate)"): never assume Low Power Mode.
+            return False
+        if runtime <= 0:
             lvl = self.get_battery_level()
-            if lvl is None or (self.last_battery_level > 10 and (lvl == 0 or self.last_battery_level - lvl > 20)):
-                lvl = self.last_battery_level
-            return lvl is not None and lvl <= 40
+            if lvl is None or lvl > 10:
+                return False
         # 15% safety margin so we engage before it's too tight.
         return runtime <= mins_left * 1.15
 
@@ -819,20 +831,31 @@ class LowPowerAutomator(rumps.App):
     def get_battery_level(self) -> Optional[int]:
         try:
             result = subprocess.run(['pmset', '-g', 'batt'], capture_output=True, text=True, timeout=5)
+            if result.returncode != 0:
+                return None
             for line in result.stdout.split('\n'):
                 if '%' in line:
-                    return int(line.split('\t')[-1].split(';')[0].replace('%', '').strip())
-        except: pass
+                    match = re.search(r'(\d+)\s*%', line)
+                    if match:
+                        val = int(match.group(1))
+                        if 0 <= val <= 100:
+                            return val
+        except Exception:
+            pass
         return None
 
     def get_time_remaining(self) -> Optional[str]:
         try:
             result = subprocess.run(['pmset', '-g', 'batt'], capture_output=True, text=True, timeout=5)
+            if result.returncode != 0:
+                return None
             for line in result.stdout.split('\n'):
                 if 'remaining' in line.lower():
                     match = re.search(r'(\d+:\d+)\s+remaining', line)
-                    if match: return match.group(1)
-        except: pass
+                    if match:
+                        return match.group(1)
+        except Exception:
+            pass
         return None
 
     def get_time_remaining_minutes(self) -> Optional[int]:
@@ -841,7 +864,8 @@ class LowPowerAutomator(rumps.App):
         try:
             h, m = map(int, time_str.split(":"))
             return h * 60 + m
-        except: return None
+        except Exception:
+            return None
 
     def update_threshold_menu_title(self) -> None:
         if self.threshold_mode == "percentage":
@@ -859,25 +883,54 @@ class LowPowerAutomator(rumps.App):
         self.update_threshold_menu_title()
         self.build_threshold_submenu()
 
-    def is_on_battery(self) -> bool:
+    def get_power_source(self) -> Optional[str]:
+        """Tri-state power source reader: 'battery', 'ac', or None (no signal).
+
+        Fail-safe: if pmset fails, times out, or emits neither power-source
+        header, return None so callers never guess or assume battery/LPM.
+        """
         try:
             result = subprocess.run(['pmset', '-g', 'batt'], capture_output=True, text=True, timeout=5)
-            return 'Battery Power' in result.stdout
-        except: return False
+            if result.returncode != 0:
+                return None
+            if 'Battery Power' in result.stdout:
+                return 'battery'
+            if 'AC Power' in result.stdout:
+                return 'ac'
+        except Exception:
+            pass
+        return None
+
+    def is_on_battery(self) -> bool:
+        return self.get_power_source() == 'battery'
 
     def get_power_mode(self) -> Optional[int]:
+        """Return active Low Power Mode state (0 or 1), or None if unreadable.
+
+        Fail-safe: returns None when pmset or power-source signal is absent so
+        callers checking `== 0` never activate LPM on missing signal and callers
+        checking `== 1` never assume LPM is active on missing signal.
+        """
+        source = self.get_power_source()
+        if source is None:
+            return None
         try:
             result = subprocess.run(['pmset', '-g', 'custom'], capture_output=True, text=True, timeout=5)
+            if result.returncode != 0:
+                return None
             curr_section = ""
             for line in result.stdout.split('\n'):
-                if 'Battery Power:' in line: curr_section = "batt"
-                elif 'AC Power:' in line: curr_section = "ac"
-                if 'lowpowermode' in line.lower():
+                if 'Battery Power:' in line:
+                    curr_section = "battery"
+                elif 'AC Power:' in line:
+                    curr_section = "ac"
+                elif 'lowpowermode' in line.lower() and curr_section == source:
                     val = int(line.strip().split()[-1])
-                    if (curr_section == "batt" and self.is_on_battery()) or (curr_section == "ac" and not self.is_on_battery()):
+                    if val in (0, 1):
                         return val
-        except: pass
-        return 0
+        except Exception:
+            pass
+        return None
 
     def get_battery_lpm_setting(self) -> Optional[int]:
         """The PERSISTED 'Battery Power' lowpowermode flag, regardless of the
@@ -891,13 +944,18 @@ class LowPowerAutomator(rumps.App):
         """
         try:
             result = subprocess.run(['pmset', '-g', 'custom'], capture_output=True, text=True, timeout=5)
+            if result.returncode != 0:
+                return None
             curr_section = ""
             for line in result.stdout.split('\n'):
                 if 'Battery Power:' in line: curr_section = "batt"
                 elif 'AC Power:' in line: curr_section = "ac"
                 elif 'lowpowermode' in line.lower() and curr_section == "batt":
-                    return int(line.strip().split()[-1])
-        except: pass
+                    val = int(line.strip().split()[-1])
+                    if val in (0, 1):
+                        return val
+        except Exception:
+            pass
         return None
 
     def _set_armed_marker(self, armed: bool) -> None:
@@ -1023,32 +1081,130 @@ class LowPowerAutomator(rumps.App):
                 queried_root_domain = True
         return False if queried_root_domain else None
 
-    def should_trigger_threshold(self) -> bool:
-        if self.is_lid_closed() and self.is_on_battery():
+    def _register_workspace_observers(self) -> None:
+        """React immediately to macOS sleep/wake so sticky battery LPM is
+        disarmed as soon as AC power is present before sleep or upon wake,
+        instead of waiting up to 5 seconds for the polling timer."""
+        try:
+            nc = AppKit.NSWorkspace.sharedWorkspace().notificationCenter()
+            main_q = AppKit.NSOperationQueue.mainQueue()
+            for name in (
+                AppKit.NSWorkspaceWillSleepNotification,
+                AppKit.NSWorkspaceDidWakeNotification,
+            ):
+                tok = nc.addObserverForName_object_queue_usingBlock_(
+                    name,
+                    None,
+                    main_q,
+                    lambda _note: self._on_sleep_or_wake(),
+                )
+                self._ws_observers.append(tok)
+        except Exception:
+            pass
+
+    def _on_sleep_or_wake(self) -> None:
+        self.trigger_start_time = None
+        self._pending_drop_reading = None
+        source = self.get_power_source()
+        if source == "ac":
+            self._last_power_source = "ac"
+            lvl = self.get_battery_level()
+            if lvl is not None and lvl > 0:
+                self.last_battery_level = lvl
+            self.disarm_battery_lpm(interactive=False)
+            if self._pre_lpm_brightness and self.restore_brightness_on_ac and not self.is_lid_closed():
+                self.restore_pre_lpm_brightness()
+            self.update_icon()
+
+    def _validate_battery_reading(self, raw_lvl: Optional[int]) -> Optional[int]:
+        """Return a trusted fresh battery percentage, or None if missing/glitchy.
+
+        Fail-safe: absence of signal (None) or an unconfirmed sudden drop (e.g.
+        transient 0% or >20-point jump on unplug/wake) returns None rather than
+        substituting a stale cached value that could falsely trigger LPM.
+        Genuine drops after long sleep are confirmed on the second consecutive
+        consistent reading (within +/-5%).
+        """
+        if raw_lvl is None or not (0 <= raw_lvl <= 100):
+            self._pending_drop_reading = None
+            return None
+
+        last = self.last_battery_level
+        is_suspicious = (
+            last is not None
+            and last > 10
+            and (raw_lvl == 0 or (last - raw_lvl > 20))
+        )
+        if is_suspicious:
+            if (
+                self._pending_drop_reading is not None
+                and abs(raw_lvl - self._pending_drop_reading) <= 5
+            ):
+                # Confirmed across two consecutive readings (e.g. real discharge
+                # during sleep) -> accept and update baseline.
+                self._pending_drop_reading = None
+                self.last_battery_level = raw_lvl
+                return raw_lvl
+            # First suspicious tick: hold off without assuming LPM.
+            self._pending_drop_reading = raw_lvl
+            return None
+
+        self._pending_drop_reading = None
+        self.last_battery_level = raw_lvl
+        return raw_lvl
+
+    def should_trigger_threshold(self, validated_lvl: Optional[int] = None) -> bool:
+        """Decide whether the configured threshold is met.
+
+        Fail-safe rule: if ANY required signal (lid state, power source,
+        battery level, or time remaining in time mode) is missing or unconfirmed,
+        return False — NEVER assume Low Power Mode on absent signal.
+        """
+        if self.is_lid_closed():
             return False
-            
-        lvl = self.get_battery_level()
-        # Fallback to last known if current is None or looks glitched (0% /
-        # sudden >20-point drop happens while the lid is closing/opening).
-        if lvl is None or (self.last_battery_level > 10 and (lvl == 0 or self.last_battery_level - lvl > 20)):
-            lvl = self.last_battery_level
+        if self.get_power_source() != "battery":
+            return False
+
+        if validated_lvl is None:
+            raw_lvl = self.get_battery_level()
+            lvl = self._validate_battery_reading(raw_lvl)
+        else:
+            lvl = validated_lvl
+
+        if lvl is None:
+            return False
 
         if self.threshold_mode == "percentage":
-            return lvl is not None and lvl <= self.threshold
-            
+            return lvl <= self.threshold
+
         rem = self.get_time_remaining_minutes()
-        # Sanity check: if rem is 0 but battery level is > 10%, it's likely a bad reading (happens on lid close)
-        if rem == 0 and lvl > 10:
+        if rem is None:
             return False
-                
-        return rem is not None and rem <= self.time_threshold_minutes
+        # Sanity check: 0 mins remaining while battery > 10% is a transient sensor glitch
+        if rem <= 0 and lvl > 10:
+            return False
+
+        return rem <= self.time_threshold_minutes
 
     def check_battery_on_launch(self) -> None:
-        if not self.automation_enabled or self.schedule_enabled:
-            return  # OFF = off; "Last Until" replaces the threshold path
-        lvl = self.get_battery_level()
-        if lvl and self.is_on_battery() and not self.is_lid_closed() and self.should_trigger_threshold() and self.get_power_mode() != 1:
-            self.arm_lpm()
+        """On launch, immediately release any orphaned sticky LPM flag if on AC
+        (and restore pending brightness), but NEVER bypass the confirmation
+        timer to force LPM on without consecutive validated readings."""
+        source = self.get_power_source()
+        if source is None:
+            return
+        self._last_power_source = source
+        if source == "ac":
+            lvl = self.get_battery_level()
+            if lvl is not None and lvl > 0:
+                self.last_battery_level = lvl
+            self.disarm_battery_lpm()
+            if self._pre_lpm_brightness:
+                if not self.restore_brightness_on_ac:
+                    self._clear_pre_lpm_brightness()
+                elif not self.is_lid_closed():
+                    self.restore_pre_lpm_brightness()
+            self.update_icon()
 
     def check_battery(self, _) -> None:
         # Master switch OFF: never turn LPM on through any path; only hand
@@ -1059,7 +1215,7 @@ class LowPowerAutomator(rumps.App):
             self.disarm_battery_lpm()
             self._window_lpm_forced = False
             self._schedule_lpm_forced = False
-            if self._pre_lpm_brightness and not self.is_on_battery():
+            if self._pre_lpm_brightness and self.get_power_source() == "ac":
                 if not self.restore_brightness_on_ac:
                     self._clear_pre_lpm_brightness()
                 elif not self.is_lid_closed():
@@ -1067,25 +1223,31 @@ class LowPowerAutomator(rumps.App):
             self.update_icon()
             return
 
-        lvl = self.get_battery_level()
-        on_batt = self.is_on_battery()
+        source = self.get_power_source()
+        # Missing power-source signal: NEVER assume battery or Low Power Mode.
+        if source is None:
+            self.trigger_start_time = None
+            return
 
-        # AUTHORITATIVE lid guard: while the lid is closed we NEVER turn Low
-        # Power Mode on, through any path (threshold, "last until", or recurring
-        # windows). Computed once per cycle and enforced at every activation
-        # site below. Release/turn-off logic is intentionally left to run so a
-        # scheduled window can still end cleanly. Turning-off logic is unaffected.
+        raw_lvl = self.get_battery_level()
+
+        # AUTHORITATIVE lid guard: while the lid is closed (or clamshell signal
+        # is absent) we NEVER turn Low Power Mode on, through any path.
         lid_closed = self.is_lid_closed()
 
         # On AC there is nothing to conserve, and the sticky battery-power LPM
         # flag WE armed must not be left armed — otherwise macOS switches Low
         # Power Mode on by itself the moment the charger comes out. Disarm our
-        # flag (never the user's own "Only on Battery" choice) and restore
-        # brightness to pre-LPM initiation levels once the lid/display is awake.
-        if not on_batt:
+        # flag (never the user's own "Only on Battery" choice), keep the cached
+        # battery level fresh while charging, and restore pre-LPM brightness.
+        if source == "ac":
+            self._last_power_source = "ac"
             self.trigger_start_time = None
             self.notification_shown = False
             self._user_declined_lpm = False
+            self._pending_drop_reading = None
+            if raw_lvl is not None and raw_lvl > 0:
+                self.last_battery_level = raw_lvl
             self.disarm_battery_lpm()
             self._window_lpm_forced = False
             self._schedule_lpm_forced = False
@@ -1099,9 +1261,21 @@ class LowPowerAutomator(rumps.App):
             self.update_icon()
             return
 
+        # Confirmed on battery power. Detect fresh AC -> Battery unplug transition
+        # so transient unplug readings never trigger LPM without confirmation.
+        just_unplugged = self._last_power_source == "ac"
+        self._last_power_source = "battery"
+        if just_unplugged:
+            self.trigger_start_time = None
+            self.notification_shown = False
+            self._pending_drop_reading = None
+
+        # Read active power mode explicitly; None means signal is unavailable
+        # (never treat None as 0 or 1).
+        curr_power_mode = self.get_power_mode()
+
         # Track pre-LPM brightness while on battery so both app-initiated and
         # externally-initiated Low Power Mode restore cleanly when plugged in.
-        curr_power_mode = self.get_power_mode()
         if curr_power_mode == 0 and not lid_closed and not self._pre_lpm_brightness:
             self._sample_non_lpm_brightness()
         elif curr_power_mode == 1 and not self._pre_lpm_brightness and self.restore_brightness_on_ac:
@@ -1116,31 +1290,48 @@ class LowPowerAutomator(rumps.App):
             self._schedule_lpm_forced = False
             self._user_declined_lpm = True
 
-        # Debounce: If we get an extreme reading (0% or large drop) but were recently high,
-        # it's likely a glitch (e.g. during lid close/open). Use last known level.
-        if lvl is not None and self.last_battery_level > 10:
-            if lvl == 0 or (self.last_battery_level - lvl > 20):
-                lvl = self.last_battery_level
-        
-        if lvl is None: 
-            lvl = self.last_battery_level # Preserve last known if system fails to report
-            
-        self.last_battery_level = lvl
-        self.record_battery_data()
+        # Validate fresh battery reading (returns None on missing/glitchy signal).
+        lvl = self._validate_battery_reading(raw_lvl)
+
+        if lvl is not None:
+            self.record_battery_data()
         self.update_icon()
+
+        # If we just transitioned from AC -> Battery, allow one clean cycle for
+        # macOS battery/estimate telemetry to settle before considering activation.
+        # Still disarm any sticky app-forced LPM if battery was charged above threshold!
+        in_window = bool(self.windows_enabled and self.windows and self._in_scheduled_window())
+        if (
+            self._app_forced_lpm
+            and not in_window
+            and not self.schedule_enabled
+            and self.threshold_mode == "percentage"
+            and lvl is not None
+            and lvl > self.threshold
+        ):
+            # Battery was charged above threshold (e.g. while asleep on AC and
+            # unplugged before a timer tick ran): release our sticky LPM flag!
+            self.disarm_battery_lpm()
+            self._window_lpm_forced = False
+            self._schedule_lpm_forced = False
+            self.update_icon()
+            curr_power_mode = self.get_power_mode()
+
+        if just_unplugged:
+            return
 
         # Recurring scheduled windows take top priority: while inside a window
         # force LPM on; on leaving, release only the LPM we forced, then fall
         # through to the rest of the automation.
         if self.windows_enabled and self.windows:
-            if self._in_scheduled_window():
-                if not lid_closed and not self._user_declined_lpm and self.get_power_mode() != 1 and self.arm_lpm():
+            if in_window:
+                if not lid_closed and not self._user_declined_lpm and curr_power_mode == 0 and self.arm_lpm():
                     self._window_lpm_forced = True
                     rumps.notification(title="LowPower Automator Pro", message="Low Power Mode ON (scheduled window)")
                 self.update_icon()
                 return
             if self._window_lpm_forced:
-                if self.get_power_mode() == 1:
+                if curr_power_mode == 1:
                     self.disarm_battery_lpm()
                     rumps.notification(title="LowPower Automator Pro", message="Scheduled window ended — Low Power Mode released")
                 self._window_lpm_forced = False
@@ -1153,13 +1344,13 @@ class LowPowerAutomator(rumps.App):
             mins_left = self._minutes_until_target()
             if mins_left is not None and mins_left <= 0:
                 # Target reached: release any LPM we forced.
-                if self._schedule_lpm_forced and self.get_power_mode() == 1:
+                if self._schedule_lpm_forced and curr_power_mode == 1:
                     self.disarm_battery_lpm()
                     rumps.notification(title="LowPower Automator Pro", message=f"Made it to {self._fmt_target()} — Low Power Mode released")
                 self._schedule_lpm_forced = False
                 return
             if self.schedule_needs_lpm() and not lid_closed and not self._user_declined_lpm:
-                if self.get_power_mode() != 1 and self.arm_lpm():
+                if curr_power_mode == 0 and self.arm_lpm():
                     self._schedule_lpm_forced = True
                     rumps.notification(title="LowPower Automator Pro", message=f"Low Power Mode ON to last until {self._fmt_target()}")
             return
@@ -1172,11 +1363,18 @@ class LowPowerAutomator(rumps.App):
                 self.update_threshold_menu_title()
                 self.build_threshold_submenu()
 
-        # Activation Logic with 5s confirmation timer
-        if on_batt and not lid_closed and not self._user_declined_lpm and self.should_trigger_threshold() and self.get_power_mode() != 1:
+        # Activation Logic with 5s confirmation timer (requires confirmed
+        # battery power, open lid, valid fresh reading, and power_mode == 0).
+        if (
+            not lid_closed
+            and not self._user_declined_lpm
+            and curr_power_mode == 0
+            and lvl is not None
+            and self.should_trigger_threshold(validated_lvl=lvl)
+        ):
             if self.trigger_start_time is None:
                 self.trigger_start_time = time.time()
-            
+
             if time.time() - self.trigger_start_time >= 5:
                 if self.arm_lpm():
                     if not self.notification_shown:
@@ -1244,15 +1442,24 @@ class LowPowerAutomator(rumps.App):
 
     def show_power_mode(self, _):
         m = self.get_power_mode()
-        rumps.alert(title="Low Power Mode" if m==1 else "Normal Mode")
+        if m == 1:
+            title = "Low Power Mode"
+        elif m == 0:
+            title = "Normal Mode"
+        else:
+            title = "Power Mode Unknown (No Signal)"
+        rumps.alert(title=title)
 
     def show_battery_analytics(self, _):
         rumps.alert(title="Analytics", message="Data collection in progress...")
 
     def show_about(self, _):
         icon = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lowpower_automator_icon.icns")
-        rumps.alert(title="LowPower Automator Pro", message="v2.0.0 Pro\n© 2025 Daniel Alan Bates",
-                    icon_path=icon if os.path.exists(icon) else None)
+        rumps.alert(
+            title="LowPower Automator Pro",
+            message="v2.1.0 Pro\nAll rights reserved. Copyright (c) 2026 Bates LLC / Daniel Bates\nbatesai.org | help@batesai.org",
+            icon_path=icon if os.path.exists(icon) else None,
+        )
 
     def show_first_launch_setup(self, timer):
         timer.stop()
